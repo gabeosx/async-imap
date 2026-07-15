@@ -34,6 +34,33 @@ pub enum Error {
     /// Error appending an e-mail.
     #[error("could not append mail to mailbox")]
     Append,
+    /// The server completed ENABLE without confirming that UIDONLY was enabled.
+    #[error("server did not confirm ENABLE UIDONLY")]
+    UidOnlyNotEnabled,
+    /// A redundant UID data item disagreed with the leading UIDFETCH UID.
+    #[error("UIDFETCH leading UID {leading_uid} disagrees with UID data item {attribute_uid}")]
+    UidFetchMismatch {
+        /// The unambiguous leading UID from the UIDFETCH response.
+        leading_uid: u32,
+        /// The redundant UID response data item.
+        attribute_uid: u32,
+    },
+    /// RFC 9738 message processing stopped at the server's per-command limit.
+    #[error("server message limit {limit} reached (lowest processed UID: {last_uid:?})")]
+    MessageLimit {
+        /// The server's per-command message limit.
+        limit: u32,
+        /// The lowest UID processed, when the server supplied it.
+        last_uid: Option<u32>,
+    },
+    /// An RFC 9394 PARTIAL range was zero, descending, or overflowed.
+    #[error("invalid ascending PARTIAL range {start}:{end}")]
+    InvalidPartialRange {
+        /// First one-based result index.
+        start: u32,
+        /// Last one-based result index.
+        end: u32,
+    },
 }
 
 /// An error occured while trying to parse a server response.

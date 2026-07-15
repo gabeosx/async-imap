@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use async_channel as channel;
 use futures::io;
 use futures::prelude::*;
-use futures::stream::Stream;
-use imap_proto::{self, MailboxDatum, Metadata, RequestId, Response};
+use futures::stream::{BoxStream, Stream};
+use imap_proto::{
+    self, Capability as ProtoCapability, MailboxDatum, Metadata, RequestId, Response,
+};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ParseError, Result};
 use crate::types::ResponseData;
 use crate::types::*;
 
@@ -89,6 +91,158 @@ pub(crate) fn parse_fetches<T: Stream<Item = io::Result<ResponseData>> + Unpin +
             .boxed()
         },
     )
+}
+
+pub(crate) async fn parse_enable_uidonly<
+    T: Stream<Item = io::Result<ResponseData>> + Unpin + Send,
+>(
+    stream: &mut T,
+    unsolicited: channel::Sender<UnsolicitedResponse>,
+    command_tag: RequestId,
+) -> Result<()> {
+    let mut enabled = false;
+
+    while let Some(resp) = stream.try_next().await? {
+        match resp.parsed() {
+            Response::Enabled(capabilities) => {
+                enabled |= capabilities.iter().any(|capability| {
+                    matches!(
+                        capability,
+                        ProtoCapability::Atom(value) if value.eq_ignore_ascii_case("UIDONLY")
+                    )
+                });
+            }
+            Response::Done {
+                tag,
+                status,
+                code,
+                information,
+            } if tag == &command_tag => {
+                use imap_proto::Status;
+                match status {
+                    Status::Ok if enabled => return Ok(()),
+                    Status::Ok => return Err(Error::UidOnlyNotEnabled),
+                    Status::Bad => {
+                        return Err(Error::Bad(format!("code: {code:?}, info: {information:?}")))
+                    }
+                    Status::No => {
+                        return Err(Error::No(format!("code: {code:?}, info: {information:?}")))
+                    }
+                    _ => {
+                        return Err(Error::Io(io::Error::other(format!(
+                            "status: {status:?}, code: {code:?}, information: {information:?}"
+                        ))))
+                    }
+                }
+            }
+            _ => handle_unilateral(resp, unsolicited.clone()),
+        }
+    }
+
+    Err(Error::ConnectionLost)
+}
+
+pub(crate) fn parse_uid_fetches<
+    'a,
+    T: Stream<Item = io::Result<ResponseData>> + Unpin + Send + 'a,
+>(
+    stream: &'a mut T,
+    unsolicited: channel::Sender<UnsolicitedResponse>,
+    uidonly: channel::Sender<UidOnlyUnsolicitedResponse>,
+    command_tag: RequestId,
+) -> BoxStream<'a, Result<UidFetch>> {
+    futures::stream::unfold((stream, false), move |(stream, done)| {
+        let unsolicited = unsolicited.clone();
+        let uidonly = uidonly.clone();
+        let command_tag = command_tag.clone();
+
+        async move {
+            if done {
+                return None;
+            }
+
+            loop {
+                let response = match stream.next().await {
+                    Some(Ok(response)) => response,
+                    Some(Err(error)) => {
+                        return Some((Err(error.into()), (stream, true)));
+                    }
+                    None => {
+                        return Some((Err(Error::ConnectionLost), (stream, true)));
+                    }
+                };
+
+                match response.parsed() {
+                    Response::UidFetch(..) => {
+                        let result = UidFetch::new(response);
+                        let done = result.is_err();
+                        return Some((result, (stream, done)));
+                    }
+                    Response::Vanished { earlier, uids } => {
+                        uidonly
+                            .try_send(UidOnlyUnsolicitedResponse::Vanished {
+                                earlier: *earlier,
+                                uids: uids.clone(),
+                            })
+                            .ok();
+                    }
+                    Response::Fetch(..) => {
+                        return Some((
+                            Err(Error::Parse(ParseError::Unexpected(
+                                "sequence-number FETCH received in UIDONLY mode".into(),
+                            ))),
+                            (stream, true),
+                        ));
+                    }
+                    Response::Done {
+                        tag,
+                        status,
+                        code,
+                        information,
+                    } if tag == &command_tag => {
+                        if let Some(imap_proto::ResponseCode::MessageLimit {
+                            limit,
+                            last_uid,
+                        }) = code
+                        {
+                            return Some((
+                                Err(Error::MessageLimit {
+                                    limit: *limit,
+                                    last_uid: *last_uid,
+                                }),
+                                (stream, true),
+                            ));
+                        }
+
+                        use imap_proto::Status;
+                        return match status {
+                            Status::Ok => None,
+                            Status::Bad => Some((
+                                Err(Error::Bad(format!(
+                                    "code: {code:?}, info: {information:?}"
+                                ))),
+                                (stream, true),
+                            )),
+                            Status::No => Some((
+                                Err(Error::No(format!(
+                                    "code: {code:?}, info: {information:?}"
+                                ))),
+                                (stream, true),
+                            )),
+                            _ => Some((
+                                Err(Error::Io(io::Error::other(format!(
+                                    "status: {status:?}, code: {code:?}, information: {information:?}"
+                                )))),
+                                (stream, true),
+                            )),
+                        };
+                    }
+                    _ => handle_unilateral(response, unsolicited.clone()),
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 pub(crate) async fn parse_status<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
@@ -566,6 +720,101 @@ mod tests {
         assert_eq!(fetches[1].uid, None);
         assert_eq!(fetches[1].body(), None);
         assert_eq!(fetches[1].header(), None);
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_uid_fetches_with_literal_and_vanished() {
+        let (send, recv) = bounded(10);
+        let (uidonly_send, uidonly_recv) = bounded(10);
+        let responses = input_stream(&[
+            "* 42 UIDFETCH (UID 42 RFC822.SIZE 5 FLAGS (\\Seen) BODY[] {5}\r\nhello)\r\n",
+            "* VANISHED 40:41\r\n",
+            "a OK FETCH completed\r\n",
+        ]);
+        let mut stream = async_std::stream::from_iter(responses);
+        let id = RequestId("a".into());
+
+        let fetches = parse_uid_fetches(&mut stream, send, uidonly_send, id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(recv.is_empty());
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].uid, 42);
+        assert_eq!(fetches[0].size, Some(5));
+        assert_eq!(fetches[0].body(), Some(&b"hello"[..]));
+        assert_eq!(fetches[0].flags().collect::<Vec<_>>(), vec![Flag::Seen]);
+        assert_eq!(
+            uidonly_recv.recv().await.unwrap(),
+            UidOnlyUnsolicitedResponse::Vanished {
+                earlier: false,
+                uids: vec![40..=41],
+            }
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_uid_fetches_rejects_redundant_uid_mismatch() {
+        let (send, _) = bounded(10);
+        let (uidonly_send, _) = bounded(10);
+        let responses = input_stream(&["* 42 UIDFETCH (UID 41)\r\n"]);
+        let mut stream = async_std::stream::from_iter(responses);
+        let id = RequestId("a".into());
+        let error = parse_uid_fetches(&mut stream, send, uidonly_send, id)
+            .try_next()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::UidFetchMismatch {
+                leading_uid: 42,
+                attribute_uid: 41
+            }
+        ));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_uid_fetches_exposes_message_limit_completion() {
+        let (send, _) = bounded(10);
+        let (uidonly_send, _) = bounded(10);
+        let responses = input_stream(&[
+            "* 42 UIDFETCH (FLAGS ())\r\n",
+            "a OK [MESSAGELIMIT 1000 42] partial\r\n",
+        ]);
+        let mut stream = async_std::stream::from_iter(responses);
+        let id = RequestId("a".into());
+        let mut fetches = parse_uid_fetches(&mut stream, send, uidonly_send, id);
+        assert_eq!(fetches.try_next().await.unwrap().unwrap().uid, 42);
+        let error = fetches.try_next().await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::MessageLimit {
+                limit: 1000,
+                last_uid: Some(42)
+            }
+        ));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_enable_uidonly_requires_confirmation() {
+        let (send, _) = bounded(10);
+        let responses = input_stream(&["* ENABLED UIDONLY\r\n", "a OK ENABLE completed\r\n"]);
+        let mut stream = async_std::stream::from_iter(responses);
+        parse_enable_uidonly(&mut stream, send, RequestId("a".into()))
+            .await
+            .unwrap();
+
+        let (send, _) = bounded(10);
+        let responses = input_stream(&["* ENABLED\r\n", "b OK ENABLE completed\r\n"]);
+        let mut stream = async_std::stream::from_iter(responses);
+        assert!(matches!(
+            parse_enable_uidonly(&mut stream, send, RequestId("b".into())).await,
+            Err(Error::UidOnlyNotEnabled)
+        ));
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]

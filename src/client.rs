@@ -41,10 +41,13 @@ macro_rules! quote {
 pub struct Session<T: Read + Write + Unpin + fmt::Debug> {
     pub(crate) conn: Connection<T>,
     pub(crate) unsolicited_responses_tx: channel::Sender<UnsolicitedResponse>,
+    pub(crate) uidonly_responses_tx: channel::Sender<UidOnlyUnsolicitedResponse>,
 
     /// Server responses that are not related to the current command. See also the note on
     /// [unilateral server responses in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7).
     pub unsolicited_responses: channel::Receiver<UnsolicitedResponse>,
+    /// RFC 9586 responses with UID-only semantics, such as VANISHED.
+    pub uidonly_responses: channel::Receiver<UidOnlyUnsolicitedResponse>,
 }
 
 impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Session<T> {}
@@ -108,6 +111,22 @@ impl<T: Read + Write + Unpin + fmt::Debug> Deref for Session<T> {
 impl<T: Read + Write + Unpin + fmt::Debug> DerefMut for Session<T> {
     fn deref_mut(&mut self) -> &mut Connection<T> {
         &mut self.conn
+    }
+}
+
+impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
+    /// Sets caller-controlled ceilings for incoming responses and literals.
+    ///
+    /// Limits must be nonzero, and the literal ceiling cannot exceed the
+    /// whole-response ceiling.
+    pub fn set_response_limits(&mut self, limits: ResponseLimits) -> Result<()> {
+        self.stream.set_response_limits(limits)?;
+        Ok(())
+    }
+
+    /// Returns the active incoming response and literal ceilings.
+    pub fn response_limits(&self) -> ResponseLimits {
+        self.stream.response_limits()
     }
 }
 
@@ -308,10 +327,13 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     // not public, just to avoid duplicating the channel creation code
     fn new(conn: Connection<T>) -> Self {
         let (tx, rx) = bounded(100);
+        let (uidonly_tx, uidonly_rx) = bounded(100);
         Session {
             conn,
             unsolicited_responses: rx,
             unsolicited_responses_tx: tx,
+            uidonly_responses: uidonly_rx,
+            uidonly_responses_tx: uidonly_tx,
         }
     }
 
@@ -491,6 +513,80 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             id,
         );
         Ok(res)
+    }
+
+    /// Enables RFC 9586 UIDONLY mode and verifies the server's untagged
+    /// ENABLED UIDONLY confirmation.
+    ///
+    /// UIDONLY is connection-scoped and must be enabled again after every
+    /// reconnect. The command is valid only after authentication and before a
+    /// mailbox is selected.
+    pub async fn enable_uidonly(&mut self) -> Result<()> {
+        let id = self.run_command("ENABLE UIDONLY").await?;
+        parse_enable_uidonly(
+            &mut self.conn.stream,
+            self.unsolicited_responses_tx.clone(),
+            id,
+        )
+        .await
+    }
+
+    /// Fetches stable UIDs after RFC 9586 UIDONLY mode has been enabled.
+    ///
+    /// Results have a required UID and no fabricated message sequence number.
+    /// VANISHED responses are delivered through Session::uidonly_responses.
+    pub async fn uid_fetch_uidonly<S1, S2>(
+        &mut self,
+        uid_set: S1,
+        query: S2,
+    ) -> Result<impl Stream<Item = Result<UidFetch>> + '_ + Send + Unpin>
+    where
+        S1: AsRef<str>,
+        S2: AsRef<str>,
+    {
+        let id = self
+            .run_command(&format!(
+                "UID FETCH {} {}",
+                uid_set.as_ref(),
+                query.as_ref()
+            ))
+            .await?;
+        Ok(parse_uid_fetches(
+            &mut self.conn.stream,
+            self.unsolicited_responses_tx.clone(),
+            self.uidonly_responses_tx.clone(),
+            id,
+        ))
+    }
+
+    /// Fetches one validated oldest-to-newest RFC 9394 PARTIAL result page.
+    ///
+    /// Call PartialRange::next to continue. Keep each page no larger than
+    /// Capabilities::message_limit when the server advertises RFC 9738.
+    pub async fn uid_fetch_uidonly_partial<S1, S2>(
+        &mut self,
+        uid_set: S1,
+        query: S2,
+        partial: PartialRange,
+    ) -> Result<impl Stream<Item = Result<UidFetch>> + '_ + Send + Unpin>
+    where
+        S1: AsRef<str>,
+        S2: AsRef<str>,
+    {
+        let id = self
+            .run_command(&format!(
+                "UID FETCH {} {} (PARTIAL {})",
+                uid_set.as_ref(),
+                query.as_ref(),
+                partial
+            ))
+            .await?;
+        Ok(parse_uid_fetches(
+            &mut self.conn.stream,
+            self.unsolicited_responses_tx.clone(),
+            self.uidonly_responses_tx.clone(),
+            id,
+        ))
     }
 
     /// Noop always succeeds, and it does nothing.
@@ -2096,6 +2192,63 @@ mod tests {
             Ok(())
         })
         .await;
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn enable_uidonly_requires_and_accepts_confirmation() {
+        let response = b"* ENABLED UIDONLY\r\nA0001 OK ENABLE completed\r\n".to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        session.enable_uidonly().await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 ENABLE UIDONLY\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_uidonly_has_no_sequence_number() {
+        let response =
+            b"* 42 UIDFETCH (UID 42 RFC822.SIZE 5 BODY[] {5}\r\nhello)\r\nA0001 OK FETCH completed\r\n"
+                .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        {
+            let fetches = session
+                .uid_fetch_uidonly("1:50", "(UID RFC822.SIZE BODY.PEEK[])")
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(fetches.len(), 1);
+            assert_eq!(fetches[0].uid, 42);
+            assert_eq!(fetches[0].body(), Some(&b"hello"[..]));
+        }
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID RFC822.SIZE BODY.PEEK[])\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_uidonly_partial_formats_ascending_page() {
+        let response = b"A0001 OK FETCH completed\r\n".to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        {
+            session
+                .uid_fetch_uidonly_partial("1:50", "(UID FLAGS)", PartialRange::new(1, 10).unwrap())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID FLAGS) (PARTIAL 1:10)\r\n".to_vec()
+        );
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]

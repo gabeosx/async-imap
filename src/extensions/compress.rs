@@ -172,13 +172,17 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             mut conn,
             unsolicited_responses_tx,
             unsolicited_responses,
+            uidonly_responses_tx,
+            uidonly_responses,
         } = self;
         conn.run_command_and_check_ok("COMPRESS DEFLATE", Some(unsolicited_responses_tx.clone()))
             .await?;
 
+        let response_limits = conn.response_limits();
         let stream = conn.into_inner();
         let deflate_stream = DeflateStream::new(stream);
-        let stream = ImapStream::new(f(deflate_stream));
+        let mut stream = ImapStream::new(f(deflate_stream));
+        stream.set_response_limits(response_limits)?;
         let conn = Connection {
             stream,
             request_ids: IdGenerator::new(),
@@ -187,6 +191,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             conn,
             unsolicited_responses_tx,
             unsolicited_responses,
+            uidonly_responses_tx,
+            uidonly_responses,
         };
         Ok(session)
     }
