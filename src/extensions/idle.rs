@@ -141,7 +141,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
             "Cannot listen to response without starting IDLE"
         );
 
-        let sender = self.session.unsolicited_responses_tx.clone();
+        let responses = self.session.response_router();
 
         let interrupt = stop_token::StopSource::new();
         let raw_stream = IdleStream::new(self);
@@ -164,11 +164,19 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
                     } => {
                         // all good continue
                     }
-                    Response::Continue { .. } => {
+                    Response::Continue(_) => {
                         // continuation, wait for it
                     }
                     Response::Done { .. } => {
-                        handle_unilateral(resp, sender.clone());
+                        handle_unilateral(resp, responses.clone());
+                    }
+                    Response::UidFetch(..) | Response::Vanished { .. } => {
+                        handle_unilateral(resp, responses.clone());
+                        responses.check_uidonly_state()?;
+                    }
+                    Response::Fetch(..) if responses.uidonly_enabled() => {
+                        handle_unilateral(resp, responses.clone());
+                        responses.check_uidonly_state()?;
                     }
                     _ => return Ok(IdleResponse::NewData(resp)),
                 }
@@ -184,13 +192,13 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
         self.id = Some(id);
         while let Some(res) = self.session.stream.try_next().await? {
             match res.parsed() {
-                Response::Continue { .. } => {
+                Response::Continue(_) => {
                     return Ok(());
                 }
                 Response::Done {
                     tag,
                     status,
-                    information,
+                    outcome,
                     ..
                 } => {
                     if tag == self.id.as_ref().unwrap()
@@ -198,14 +206,14 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
                     {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::ConnectionRefused,
-                            information.as_ref().unwrap().to_string(),
+                            outcome.information.as_ref().unwrap().to_string(),
                         )
                         .into());
                     }
-                    handle_unilateral(res, self.session.unsolicited_responses_tx.clone());
+                    handle_unilateral(res, self.session.response_router());
                 }
                 _ => {
-                    handle_unilateral(res, self.session.unsolicited_responses_tx.clone());
+                    handle_unilateral(res, self.session.response_router());
                 }
             }
         }
@@ -221,9 +229,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
             "Cannot call DONE on a non initialized idle connection"
         );
         self.session.run_command_untagged("DONE").await?;
-        let sender = self.session.unsolicited_responses_tx.clone();
+        let responses = self.session.response_router();
         self.session
-            .check_done_ok(&self.id.expect("invalid setup"), Some(sender))
+            .check_done_ok_routed(&self.id.expect("invalid setup"), Some(responses))
             .await?;
 
         Ok(self.session)

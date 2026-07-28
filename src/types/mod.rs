@@ -2,6 +2,35 @@
 
 use std::borrow::Cow;
 
+/// Caller-controlled limits for one parsed server response and any declared
+/// literal within it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResponseLimits {
+    /// Maximum encoded bytes accepted for one complete server response.
+    pub max_response_bytes: usize,
+    /// Maximum bytes accepted for any one declared IMAP literal.
+    pub max_literal_bytes: usize,
+}
+
+impl ResponseLimits {
+    /// Preserves the historical global 512 MiB parser ceiling.
+    pub const DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+    /// Creates explicit response and literal ceilings.
+    pub const fn new(max_response_bytes: usize, max_literal_bytes: usize) -> Self {
+        Self {
+            max_response_bytes,
+            max_literal_bytes,
+        }
+    }
+}
+
+impl Default for ResponseLimits {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_BYTES, Self::DEFAULT_MAX_BYTES)
+    }
+}
+
 /// From section [2.3.1.1 of RFC 3501](https://tools.ietf.org/html/rfc3501#section-2.3.1.1).
 ///
 /// A 32-bit value assigned to each message, which when used with the unique identifier validity
@@ -196,6 +225,9 @@ pub use self::mailbox::Mailbox;
 
 mod fetch;
 pub use self::fetch::Fetch;
+
+mod uid_fetch;
+pub use self::uid_fetch::{PartialRange, UidFetch, UidOnlyUnsolicitedResponse};
 
 mod name;
 pub use self::name::{Name, NameAttribute};

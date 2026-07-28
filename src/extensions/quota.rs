@@ -1,14 +1,12 @@
 //! Adds support for the GETQUOTA and GETQUOTAROOT commands specificed in [RFC2087](https://tools.ietf.org/html/rfc2087).
 
-use async_channel as channel;
 use futures::io;
 use futures::prelude::*;
 use imap_proto::{self, RequestId, Response};
 
-use crate::types::*;
 use crate::{
     error::Result,
-    parse::{filter, handle_unilateral},
+    parse::{ResponseRouter, filter, handle_unilateral},
 };
 use crate::{
     error::{Error, ParseError},
@@ -17,9 +15,10 @@ use crate::{
 
 pub(crate) async fn parse_get_quota<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
     stream: &mut T,
-    unsolicited: channel::Sender<UnsolicitedResponse>,
+    responses: impl Into<ResponseRouter>,
     command_tag: RequestId,
 ) -> Result<Quota> {
+    let responses = responses.into();
     let mut quota = None;
     while let Some(resp) = stream
         .take_while(|res| filter(res, &command_tag))
@@ -29,11 +28,12 @@ pub(crate) async fn parse_get_quota<T: Stream<Item = io::Result<ResponseData>> +
         match resp.parsed() {
             Response::Quota(q) => quota = Some(q.clone().into()),
             _ => {
-                handle_unilateral(resp, unsolicited.clone());
+                handle_unilateral(resp, responses.clone());
             }
         }
     }
 
+    responses.check_uidonly_state()?;
     match quota {
         Some(q) => Ok(q),
         None => Err(Error::Parse(ParseError::ExpectedResponseNotFound(
@@ -44,9 +44,10 @@ pub(crate) async fn parse_get_quota<T: Stream<Item = io::Result<ResponseData>> +
 
 pub(crate) async fn parse_get_quota_root<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
     stream: &mut T,
-    unsolicited: channel::Sender<UnsolicitedResponse>,
+    responses: impl Into<ResponseRouter>,
     command_tag: RequestId,
 ) -> Result<(Vec<QuotaRoot>, Vec<Quota>)> {
+    let responses = responses.into();
     let mut roots: Vec<QuotaRoot> = Vec::new();
     let mut quotas: Vec<Quota> = Vec::new();
 
@@ -63,10 +64,11 @@ pub(crate) async fn parse_get_quota_root<T: Stream<Item = io::Result<ResponseDat
                 quotas.push(q.clone().into());
             }
             _ => {
-                handle_unilateral(resp, unsolicited.clone());
+                handle_unilateral(resp, responses.clone());
             }
         }
     }
 
+    responses.check_uidonly_state()?;
     Ok((roots, quotas))
 }

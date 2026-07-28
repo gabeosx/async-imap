@@ -3,6 +3,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::str;
+use std::sync::Arc;
 
 use async_channel::{self as channel, bounded};
 #[cfg(feature = "runtime-async-std")]
@@ -28,6 +29,16 @@ macro_rules! quote {
     };
 }
 
+macro_rules! response_router {
+    ($session:expr) => {
+        ResponseRouter::with_state(
+            $session.unsolicited_responses_tx.clone(),
+            $session.uidonly_responses_tx.clone(),
+            $session.uidonly_state.clone(),
+        )
+    };
+}
+
 /// An authenticated IMAP session providing the usual IMAP commands. This type is what you get from
 /// a succesful login attempt.
 ///
@@ -41,10 +52,14 @@ macro_rules! quote {
 pub struct Session<T: Read + Write + Unpin + fmt::Debug> {
     pub(crate) conn: Connection<T>,
     pub(crate) unsolicited_responses_tx: channel::Sender<UnsolicitedResponse>,
+    pub(crate) uidonly_responses_tx: channel::Sender<UidOnlyUnsolicitedResponse>,
+    pub(crate) uidonly_state: Arc<UidOnlyState>,
 
     /// Server responses that are not related to the current command. See also the note on
     /// [unilateral server responses in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7).
     pub unsolicited_responses: channel::Receiver<UnsolicitedResponse>,
+    /// RFC 9586 responses with UID-only semantics, such as VANISHED.
+    pub uidonly_responses: channel::Receiver<UidOnlyUnsolicitedResponse>,
 }
 
 impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Session<T> {}
@@ -108,6 +123,22 @@ impl<T: Read + Write + Unpin + fmt::Debug> Deref for Session<T> {
 impl<T: Read + Write + Unpin + fmt::Debug> DerefMut for Session<T> {
     fn deref_mut(&mut self) -> &mut Connection<T> {
         &mut self.conn
+    }
+}
+
+impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
+    /// Sets caller-controlled ceilings for incoming responses and literals.
+    ///
+    /// Limits must be nonzero, and the literal ceiling cannot exceed the
+    /// whole-response ceiling.
+    pub fn set_response_limits(&mut self, limits: ResponseLimits) -> Result<()> {
+        self.stream.set_response_limits(limits)?;
+        Ok(())
+    }
+
+    /// Returns the active incoming response and literal ceilings.
+    pub fn response_limits(&self) -> ResponseLimits {
+        self.stream.response_limits()
     }
 }
 
@@ -210,20 +241,23 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
 
             if let Response::Done {
                 status,
-                code,
-                information,
+                outcome,
                 tag,
             } = res.parsed()
             {
                 ok_or_unauth_client_err!(
-                    self.check_status_ok(status, code.as_ref(), information.as_deref()),
+                    self.check_status_ok(
+                        status,
+                        outcome.code.as_ref(),
+                        outcome.information.as_deref(),
+                    ),
                     self
                 );
 
                 if *tag == id {
                     let capabilities =
                         if let Some(imap_proto::types::ResponseCode::Capabilities(capabilities)) =
-                            code
+                            &outcome.code
                         {
                             use crate::types::{Capabilities, Capability};
                             let capability_set: HashSet<Capability> =
@@ -308,8 +342,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                 return Err((Error::ConnectionLost, self));
             };
             match res.parsed() {
-                Response::Continue { information, .. } => {
-                    let challenge = if let Some(text) = information {
+                Response::Continue(outcome) => {
+                    let challenge = if let Some(text) = &outcome.information {
                         ok_or_unauth_client_err!(
                             base64::engine::general_purpose::STANDARD
                                 .decode(text.as_ref())
@@ -350,11 +384,24 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     // not public, just to avoid duplicating the channel creation code
     fn new(conn: Connection<T>) -> Self {
         let (tx, rx) = bounded(100);
+        let (uidonly_tx, uidonly_rx) = bounded(100);
+        let uidonly_state = Arc::new(UidOnlyState::default());
         Session {
             conn,
             unsolicited_responses: rx,
             unsolicited_responses_tx: tx,
+            uidonly_responses: uidonly_rx,
+            uidonly_responses_tx: uidonly_tx,
+            uidonly_state,
         }
+    }
+
+    pub(crate) fn response_router(&self) -> ResponseRouter {
+        ResponseRouter::with_state(
+            self.unsolicited_responses_tx.clone(),
+            self.uidonly_responses_tx.clone(),
+            self.uidonly_state.clone(),
+        )
     }
 
     /// Selects a mailbox.
@@ -379,12 +426,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(&format!("SELECT {}", validate_str(mailbox_name.as_ref())?))
             .await?;
-        let mbox = parse_mailbox(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let mbox = parse_mailbox(&mut self.conn.stream, response_router!(self), id).await?;
 
         Ok(mbox)
     }
@@ -398,12 +440,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 validate_str(mailbox_name.as_ref())?
             ))
             .await?;
-        let mbox = parse_mailbox(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let mbox = parse_mailbox(&mut self.conn.stream, response_router!(self), id).await?;
 
         Ok(mbox)
     }
@@ -416,12 +453,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(&format!("EXAMINE {}", validate_str(mailbox_name.as_ref())?))
             .await?;
-        let mbox = parse_mailbox(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let mbox = parse_mailbox(&mut self.conn.stream, response_router!(self), id).await?;
 
         Ok(mbox)
     }
@@ -500,11 +532,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 query.as_ref()
             ))
             .await?;
-        let res = parse_fetches(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_fetches(&mut self.conn.stream, response_router!(self), id);
 
         Ok(res)
     }
@@ -527,23 +555,83 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 query.as_ref()
             ))
             .await?;
-        let res = parse_fetches(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_fetches(&mut self.conn.stream, response_router!(self), id);
         Ok(res)
+    }
+
+    /// Enables RFC 9586 UIDONLY mode and verifies the server's untagged
+    /// ENABLED UIDONLY confirmation.
+    ///
+    /// UIDONLY is connection-scoped and must be enabled again after every
+    /// reconnect. The command is valid only after authentication and before a
+    /// mailbox is selected.
+    pub async fn enable_uidonly(&mut self) -> Result<()> {
+        let id = self.run_command("ENABLE UIDONLY").await?;
+        parse_enable_uidonly(&mut self.conn.stream, response_router!(self), id).await?;
+        self.uidonly_state.enable();
+        Ok(())
+    }
+
+    /// Fetches stable UIDs after RFC 9586 UIDONLY mode has been enabled.
+    ///
+    /// Results have a required UID and no fabricated message sequence number.
+    /// VANISHED responses are delivered through Session::uidonly_responses.
+    pub async fn uid_fetch_uidonly<S1, S2>(
+        &mut self,
+        uid_set: S1,
+        query: S2,
+    ) -> Result<impl Stream<Item = Result<UidFetch>> + '_ + Send + Unpin>
+    where
+        S1: AsRef<str>,
+        S2: AsRef<str>,
+    {
+        let id = self
+            .run_command(&format!(
+                "UID FETCH {} {}",
+                uid_set.as_ref(),
+                query.as_ref()
+            ))
+            .await?;
+        Ok(parse_uid_fetches(
+            &mut self.conn.stream,
+            response_router!(self),
+            id,
+        ))
+    }
+
+    /// Fetches one RFC 9394 PARTIAL result range.
+    ///
+    /// Keep each range no larger than Capabilities::message_limit when the
+    /// server advertises RFC 9738. Callers choose their own paging policy.
+    pub async fn uid_fetch_uidonly_partial<S1, S2>(
+        &mut self,
+        uid_set: S1,
+        query: S2,
+        partial: PartialRange,
+    ) -> Result<impl Stream<Item = Result<UidFetch>> + '_ + Send + Unpin>
+    where
+        S1: AsRef<str>,
+        S2: AsRef<str>,
+    {
+        let id = self
+            .run_command(&format!(
+                "UID FETCH {} {} (PARTIAL {})",
+                uid_set.as_ref(),
+                query.as_ref(),
+                partial
+            ))
+            .await?;
+        Ok(parse_uid_fetches(
+            &mut self.conn.stream,
+            response_router!(self),
+            id,
+        ))
     }
 
     /// Noop always succeeds, and it does nothing.
     pub async fn noop(&mut self) -> Result<()> {
         let id = self.run_command("NOOP").await?;
-        parse_noop(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        parse_noop(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(())
     }
 
@@ -673,12 +761,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// one of the listed capabilities. See [`Capabilities`] for further details.
     pub async fn capabilities(&mut self) -> Result<Capabilities> {
         let id = self.run_command("CAPABILITY").await?;
-        let c = parse_capabilities(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let c = parse_capabilities(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(c)
     }
 
@@ -687,11 +770,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// The message sequence number of each message that is removed is returned.
     pub async fn expunge(&mut self) -> Result<impl Stream<Item = Result<Seq>> + '_ + Send> {
         let id = self.run_command("EXPUNGE").await?;
-        let res = parse_expunge(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_expunge(&mut self.conn.stream, response_router!(self), id);
         Ok(res)
     }
 
@@ -724,11 +803,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(&format!("UID EXPUNGE {}", uid_set.as_ref()))
             .await?;
-        let res = parse_expunge(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_expunge(&mut self.conn.stream, response_router!(self), id);
         Ok(res)
     }
 
@@ -832,11 +907,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 query.as_ref()
             ))
             .await?;
-        let res = parse_fetches(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_fetches(&mut self.conn.stream, response_router!(self), id);
         Ok(res)
     }
 
@@ -858,11 +929,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 query.as_ref()
             ))
             .await?;
-        let res = parse_fetches(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let res = parse_fetches(&mut self.conn.stream, response_router!(self), id);
         Ok(res)
     }
 
@@ -1012,11 +1079,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 mailbox_pattern.unwrap_or("\"\"")
             ))
             .await?;
-        let names = parse_names(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let names = parse_names(&mut self.conn.stream, response_router!(self), id);
 
         Ok(names)
     }
@@ -1048,11 +1111,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
                 validate_str(mailbox_pattern.unwrap_or(""))?
             ))
             .await?;
-        let names = parse_names(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        );
+        let names = parse_names(&mut self.conn.stream, response_router!(self), id);
 
         Ok(names)
     }
@@ -1106,7 +1165,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let mbox = parse_status(
             &mut self.conn.stream,
             mailbox_name.as_ref(),
-            self.unsolicited_responses_tx.clone(),
+            response_router!(self),
             id,
         )
         .await?;
@@ -1177,16 +1236,15 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let Some(res) = self.read_response().await? else {
             return Err(Error::Append);
         };
-        let Response::Continue { .. } = res.parsed() else {
+        let Response::Continue(_) = res.parsed() else {
             return Err(Error::Append);
         };
 
         self.stream.as_mut().write_all(content).await?;
         self.stream.as_mut().write_all(b"\r\n").await?;
         self.stream.flush().await?;
-        self.conn
-            .check_done_ok(&id, Some(self.unsolicited_responses_tx.clone()))
-            .await?;
+        let responses = self.response_router();
+        self.conn.check_done_ok_routed(&id, Some(responses)).await?;
         Ok(())
     }
 
@@ -1238,12 +1296,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(&format!("SEARCH {}", query.as_ref()))
             .await?;
-        let seqs = parse_ids(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let seqs = parse_ids(&mut self.conn.stream, response_router!(self), id).await?;
 
         Ok(seqs)
     }
@@ -1255,12 +1308,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(&format!("UID SEARCH {}", query.as_ref()))
             .await?;
-        let uids = parse_ids(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let uids = parse_ids(&mut self.conn.stream, response_router!(self), id).await?;
 
         Ok(uids)
     }
@@ -1270,12 +1318,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(format!("GETQUOTA {}", validate_str(quota_root)?))
             .await?;
-        let c = parse_get_quota(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let c = parse_get_quota(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(c)
     }
 
@@ -1287,12 +1330,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(format!("GETQUOTAROOT {}", validate_str(mailbox_name)?))
             .await?;
-        let c = parse_get_quota_root(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let c = parse_get_quota_root(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(c)
     }
 
@@ -1319,7 +1357,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let metadata = parse_metadata(
             &mut self.conn.stream,
             mailbox_name,
-            self.unsolicited_responses_tx.clone(),
+            response_router!(self),
             id,
         )
         .await?;
@@ -1336,12 +1374,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         let id = self
             .run_command(format!("ID ({})", format_identification(identification)))
             .await?;
-        let server_identification = parse_id(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let server_identification =
+            parse_id(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(server_identification)
     }
 
@@ -1350,30 +1384,25 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// Sends `ID NIL` command and returns server response.
     pub async fn id_nil(&mut self) -> Result<Option<HashMap<String, String>>> {
         let id = self.run_command("ID NIL").await?;
-        let server_identification = parse_id(
-            &mut self.conn.stream,
-            self.unsolicited_responses_tx.clone(),
-            id,
-        )
-        .await?;
+        let server_identification =
+            parse_id(&mut self.conn.stream, response_router!(self), id).await?;
         Ok(server_identification)
     }
 
     // these are only here because they are public interface, the rest is in `Connection`
     /// Runs a command and checks if it returns OK.
     pub async fn run_command_and_check_ok<S: AsRef<str>>(&mut self, command: S) -> Result<()> {
-        self.conn
-            .run_command_and_check_ok(
-                command.as_ref(),
-                Some(self.unsolicited_responses_tx.clone()),
-            )
-            .await?;
+        self.uidonly_state.check()?;
+        let id = self.conn.run_command(command.as_ref()).await?;
+        let responses = self.response_router();
+        self.conn.check_done_ok_routed(&id, Some(responses)).await?;
 
         Ok(())
     }
 
     /// Runs any command passed to it.
     pub async fn run_command<S: AsRef<str>>(&mut self, command: S) -> Result<RequestId> {
+        self.uidonly_state.check()?;
         let id = self.conn.run_command(command.as_ref()).await?;
 
         Ok(id)
@@ -1381,6 +1410,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
 
     /// Runs an arbitrary command, without adding a tag to it.
     pub async fn run_command_untagged<S: AsRef<str>>(&mut self, command: S) -> Result<()> {
+        self.uidonly_state.check()?;
         self.conn.run_command_untagged(command.as_ref()).await?;
 
         Ok(())
@@ -1450,9 +1480,20 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         id: &RequestId,
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
     ) -> Result<()> {
-        match self.stream.try_next().await? {
-            Some(first_res) => self.check_done_ok_from(id, unsolicited, first_res).await,
-            _ => Err(Error::ConnectionLost),
+        self.check_done_ok_routed(id, unsolicited.map(Into::into))
+            .await
+    }
+
+    pub(crate) async fn check_done_ok_routed(
+        &mut self,
+        id: &RequestId,
+        responses: Option<ResponseRouter>,
+    ) -> Result<()> {
+        if let Some(first_res) = self.stream.try_next().await? {
+            self.check_done_ok_from_routed(id, responses, first_res)
+                .await
+        } else {
+            Err(Error::ConnectionLost)
         }
     }
 
@@ -1460,25 +1501,41 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         &mut self,
         id: &RequestId,
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
+        response: ResponseData,
+    ) -> Result<()> {
+        self.check_done_ok_from_routed(id, unsolicited.map(Into::into), response)
+            .await
+    }
+
+    pub(crate) async fn check_done_ok_from_routed(
+        &mut self,
+        id: &RequestId,
+        responses: Option<ResponseRouter>,
         mut response: ResponseData,
     ) -> Result<()> {
         loop {
             if let Response::Done {
                 status,
-                code,
-                information,
+                outcome,
                 tag,
             } = response.parsed()
             {
-                self.check_status_ok(status, code.as_ref(), information.as_deref())?;
+                self.check_status_ok(
+                    status,
+                    outcome.code.as_ref(),
+                    outcome.information.as_deref(),
+                )?;
 
                 if tag == id {
+                    if let Some(responses) = &responses {
+                        responses.check_uidonly_state()?;
+                    }
                     return Ok(());
                 }
             }
 
-            if let Some(unsolicited) = unsolicited.clone() {
-                handle_unilateral(response, unsolicited);
+            if let Some(responses) = responses.clone() {
+                handle_unilateral(response, responses);
             }
 
             let Some(res) = self.stream.try_next().await? else {
@@ -1578,8 +1635,10 @@ mod tests {
             actual_response.parsed(),
             &Response::Data {
                 status: Status::Ok,
-                code: None,
-                information: Some(Cow::Borrowed("Dovecot ready.")),
+                outcome: imap_proto::Outcome {
+                    code: None,
+                    information: Some(Cow::Borrowed("Dovecot ready.")),
+                },
             }
         );
     }
@@ -2193,6 +2252,286 @@ mod tests {
             Ok(())
         })
         .await;
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn enable_uidonly_requires_and_accepts_confirmation() {
+        let response = b"* ENABLED UIDONLY\r\nA0001 OK ENABLE completed\r\n".to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        session.enable_uidonly().await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 ENABLE UIDONLY\r\n".to_vec()
+        );
+
+        let response = b"* CAPABILITY IMAP4rev1 UIDONLY\r\nA0001 OK ENABLE completed\r\n".to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        assert!(matches!(
+            session.enable_uidonly().await,
+            Err(Error::UidOnlyNotEnabled)
+        ));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_uidonly_has_no_sequence_number() {
+        let response =
+            b"* 42 UIDFETCH (UID 42 RFC822.SIZE 5 BODY[] {5}\r\nhello)\r\nA0001 OK FETCH completed\r\n"
+                .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        {
+            let fetches = session
+                .uid_fetch_uidonly("1:50", "(UID RFC822.SIZE BODY.PEEK[])")
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(fetches.len(), 1);
+            assert_eq!(fetches[0].uid, 42);
+            assert_eq!(fetches[0].body(), Some(&b"hello"[..]));
+        }
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID RFC822.SIZE BODY.PEEK[])\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_uidonly_partial_formats_all_rfc_range_directions() {
+        let response =
+            b"A0001 OK FETCH completed\r\nA0002 OK FETCH completed\r\nA0003 OK FETCH completed\r\n"
+                .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        {
+            session
+                .uid_fetch_uidonly_partial("1:50", "(UID FLAGS)", PartialRange::new(1, 10).unwrap())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            session
+                .uid_fetch_uidonly_partial("1:50", "(UID FLAGS)", PartialRange::new(10, 1).unwrap())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            session
+                .uid_fetch_uidonly_partial(
+                    "1:50",
+                    "(UID FLAGS)",
+                    PartialRange::new(-1, -10).unwrap(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID FLAGS) (PARTIAL 1:10)\r\n\
+              A0002 UID FETCH 1:50 (UID FLAGS) (PARTIAL 10:1)\r\n\
+              A0003 UID FETCH 1:50 (UID FLAGS) (PARTIAL -1:-10)\r\n"
+                .to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uidonly_events_are_typed_during_noop() {
+        let response = b"* 42 UIDFETCH (UID 42 FLAGS (\\Seen))\r\n\
+                         * VANISHED 40:41\r\n\
+                         * 3 EXISTS\r\n\
+                         A0001 OK NOOP completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        session.noop().await.unwrap();
+
+        let UidOnlyUnsolicitedResponse::UidFetch(fetch) =
+            session.uidonly_responses.recv().await.unwrap()
+        else {
+            panic!("expected typed UIDFETCH")
+        };
+        assert_eq!(fetch.uid, 42);
+        assert_eq!(fetch.flags().collect::<Vec<_>>(), vec![Flag::Seen]);
+        assert_eq!(
+            session.uidonly_responses.recv().await.unwrap(),
+            UidOnlyUnsolicitedResponse::Vanished {
+                earlier: false,
+                uids: vec![40..=41]
+            }
+        );
+        assert_eq!(
+            session.unsolicited_responses.recv().await.unwrap(),
+            UnsolicitedResponse::Exists(3)
+        );
+    }
+
+    #[cfg(feature = "compress")]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn compress_routes_uidonly_events_before_switching_streams() {
+        let response = b"* 42 UIDFETCH (UID 42 FLAGS ())\r\n\
+                         * VANISHED 40:41\r\n\
+                         A0001 OK COMPRESS completed\r\n"
+            .to_vec();
+        let session = mock_session!(MockStream::new(response));
+        let session = session.compress(|stream| stream).await.unwrap();
+
+        let UidOnlyUnsolicitedResponse::UidFetch(fetch) =
+            session.uidonly_responses.recv().await.unwrap()
+        else {
+            panic!("expected typed UIDFETCH")
+        };
+        assert_eq!(fetch.uid, 42);
+        assert_eq!(
+            session.uidonly_responses.recv().await.unwrap(),
+            UidOnlyUnsolicitedResponse::Vanished {
+                earlier: false,
+                uids: vec![40..=41]
+            }
+        );
+        assert!(session.unsolicited_responses.is_empty());
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_mismatch_during_noop_poison_session_after_drain() {
+        let response = b"* ENABLED UIDONLY\r\n\
+                         A0001 OK ENABLE completed\r\n\
+                         * 42 UIDFETCH (UID 41)\r\n\
+                         A0002 OK NOOP completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        session.enable_uidonly().await.unwrap();
+
+        assert!(matches!(
+            session.noop().await,
+            Err(Error::UidFetchMismatch {
+                leading_uid: 42,
+                attribute_uid: 41
+            })
+        ));
+        assert!(matches!(
+            session.noop().await,
+            Err(Error::UidFetchMismatch { .. })
+        ));
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 ENABLE UIDONLY\r\nA0002 NOOP\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn sequence_fetch_during_uidonly_noop_poison_session_after_drain() {
+        let response = b"* ENABLED UIDONLY\r\n\
+                         A0001 OK ENABLE completed\r\n\
+                         * 1 FETCH (UID 42)\r\n\
+                         A0002 OK NOOP completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        session.enable_uidonly().await.unwrap();
+
+        assert!(matches!(
+            session.noop().await,
+            Err(Error::Parse(ParseError::Unexpected(_)))
+        ));
+        assert!(matches!(
+            session.noop().await,
+            Err(Error::Parse(ParseError::Unexpected(_)))
+        ));
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 ENABLE UIDONLY\r\nA0002 NOOP\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_mismatch_drains_before_later_noop() {
+        let response = b"* 42 UIDFETCH (UID 41)\r\n\
+                         A0001 OK FETCH completed\r\n\
+                         A0002 OK NOOP completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        let error = session
+            .uid_fetch_uidonly("1:50", "(UID)")
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::UidFetchMismatch {
+                leading_uid: 42,
+                attribute_uid: 41
+            }
+        ));
+        session.noop().await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID)\r\nA0002 NOOP\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn sequence_fetch_in_uidonly_stream_drains_before_later_noop() {
+        let response = b"* 1 FETCH (UID 42)\r\n\
+                         A0001 OK FETCH completed\r\n\
+                         A0002 OK NOOP completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+        let error = session
+            .uid_fetch_uidonly("1:50", "(UID)")
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Parse(ParseError::Unexpected(_))));
+        session.noop().await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 UID FETCH 1:50 (UID)\r\nA0002 NOOP\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn ordinary_fetch_and_uid_fetch_remain_sequence_number_responses() {
+        let response = b"* 7 FETCH (UID 42 FLAGS (\\Seen))\r\n\
+                         A0001 OK FETCH completed\r\n\
+                         * 8 FETCH (UID 43 FLAGS ())\r\n\
+                         A0002 OK FETCH completed\r\n"
+            .to_vec();
+        let mut session = mock_session!(MockStream::new(response));
+
+        let fetched = session
+            .fetch("7", "(UID FLAGS)")
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!((fetched[0].message, fetched[0].uid), (7, Some(42)));
+
+        let uid_fetched = session
+            .uid_fetch("43", "(UID FLAGS)")
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!((uid_fetched[0].message, uid_fetched[0].uid), (8, Some(43)));
+        assert!(session.uidonly_responses.is_empty());
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
