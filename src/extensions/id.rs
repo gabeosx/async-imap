@@ -1,16 +1,14 @@
 //! IMAP ID extension specified in [RFC2971](https://datatracker.ietf.org/doc/html/rfc2971)
 
-use async_channel as channel;
 use futures::io;
 use futures::prelude::*;
 use imap_proto::{self, RequestId, Response};
 use std::collections::HashMap;
 
 use crate::types::ResponseData;
-use crate::types::*;
 use crate::{
     error::Result,
-    parse::{filter, handle_unilateral},
+    parse::{filter, handle_unilateral, ResponseRouter},
 };
 
 fn escape(s: &str) -> String {
@@ -37,9 +35,10 @@ pub(crate) fn format_identification<'a, 'b>(
 
 pub(crate) async fn parse_id<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
     stream: &mut T,
-    unsolicited: channel::Sender<UnsolicitedResponse>,
+    responses: impl Into<ResponseRouter>,
     command_tag: RequestId,
 ) -> Result<Option<HashMap<String, String>>> {
+    let responses = responses.into();
     let mut id = None;
     while let Some(resp) = stream
         .take_while(|res| filter(res, &command_tag))
@@ -55,11 +54,12 @@ pub(crate) async fn parse_id<T: Stream<Item = io::Result<ResponseData>> + Unpin>
                 })
             }
             _ => {
-                handle_unilateral(resp, unsolicited.clone());
+                handle_unilateral(resp, responses.clone());
             }
         }
     }
 
+    responses.check_uidonly_state()?;
     Ok(id)
 }
 

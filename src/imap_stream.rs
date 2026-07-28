@@ -11,7 +11,7 @@ use nom::Needed;
 #[cfg(feature = "runtime-tokio")]
 use tokio::io::{AsyncRead as Read, AsyncWrite as Write, AsyncWriteExt};
 
-use crate::types::{Request, ResponseData};
+use crate::types::{Request, ResponseData, ResponseLimits};
 
 /// Wraps a stream, and parses incoming data as imap server messages. Writes outgoing data
 /// as imap client messages.
@@ -25,6 +25,7 @@ pub struct ImapStream<R: Read + Write> {
     decode_needs: usize,
     /// The buffer.
     buffer: Buffer,
+    response_limits: ResponseLimits,
 
     /// True if the stream should not return any more items.
     ///
@@ -44,7 +45,26 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
             buffer: Buffer::new(),
             decode_needs: 0,
             read_closed: false,
+            response_limits: ResponseLimits::default(),
         }
+    }
+
+    pub(crate) fn set_response_limits(&mut self, limits: ResponseLimits) -> io::Result<()> {
+        if limits.max_response_bytes == 0
+            || limits.max_literal_bytes == 0
+            || limits.max_literal_bytes > limits.max_response_bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response limits must be nonzero and literal <= response",
+            ));
+        }
+        self.response_limits = limits;
+        Ok(())
+    }
+
+    pub(crate) fn response_limits(&self) -> ResponseLimits {
+        self.response_limits
     }
 
     pub async fn encode(&mut self, msg: Request) -> Result<(), io::Error> {
@@ -104,8 +124,26 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
         let res = ResponseData::try_new_or_recover(block, |buf| {
             let buf = &buf[..self.buffer.used()];
             log::trace!("decode: input: {:?}", std::str::from_utf8(buf));
-            match imap_proto::parser::parse_response(buf) {
+            match imap_proto::parser::parse_response_with_enabled(buf) {
                 Ok((remaining, response)) => {
+                    let consumed = buf.len() - remaining.len();
+                    if consumed > self.response_limits.max_response_bytes {
+                        return Err(Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming IMAP response exceeds configured ceiling",
+                        )));
+                    }
+                    if declared_literal_over_limit(
+                        &buf[..consumed],
+                        self.response_limits.max_literal_bytes,
+                    )
+                    .is_some()
+                    {
+                        return Err(Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming IMAP literal exceeds configured ceiling",
+                        )));
+                    }
                     // TODO: figure out if we can use a minimum required size for a response.
                     self.decode_needs = 0;
                     self.buffer.reset_with_data(remaining);
@@ -113,11 +151,39 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                 }
                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
                     log::trace!("decode: incomplete data, need minimum {min} bytes");
-                    self.decode_needs = self.buffer.used() + usize::from(min);
+                    let required = self
+                        .buffer
+                        .used()
+                        .checked_add(usize::from(min))
+                        .ok_or_else(|| {
+                            Some(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "incoming IMAP response size overflow",
+                            ))
+                        })?;
+                    if required > self.response_limits.max_response_bytes
+                        || declared_literal_over_limit(buf, self.response_limits.max_literal_bytes)
+                            .is_some()
+                    {
+                        return Err(Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming IMAP response or literal exceeds configured ceiling",
+                        )));
+                    }
+                    self.decode_needs = required;
                     Err(None)
                 }
                 Err(nom::Err::Incomplete(_)) => {
                     log::trace!("decode: incomplete data, need unknown number of bytes");
+                    if self.buffer.used() >= self.response_limits.max_response_bytes
+                        || declared_literal_over_limit(buf, self.response_limits.max_literal_bytes)
+                            .is_some()
+                    {
+                        return Err(Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming IMAP response or literal exceeds configured ceiling",
+                        )));
+                    }
                     self.decode_needs = 0;
                     Err(None)
                 }
@@ -152,8 +218,21 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
             return Poll::Ready(Some(Ok(response)));
         }
         loop {
-            this.buffer.ensure_capacity(this.decode_needs)?;
+            let remaining = this
+                .response_limits
+                .max_response_bytes
+                .saturating_sub(this.buffer.used());
+            if remaining == 0 {
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incoming IMAP response exceeds configured ceiling",
+                ))));
+            }
+            this.buffer
+                .ensure_capacity(this.decode_needs, this.response_limits.max_response_bytes)?;
             let buf = this.buffer.free_as_mut_slice();
+            let read_len = buf.len().min(remaining);
+            let buf = &mut buf[..read_len];
 
             // The buffer should have at least one byte free
             // before we try reading into it
@@ -200,7 +279,6 @@ struct Buffer {
 
 impl Buffer {
     const BLOCK_SIZE: usize = 1024 * 4;
-    const MAX_CAPACITY: usize = 512 * 1024 * 1024; // 512 MiB
 
     fn new() -> Self {
         Self {
@@ -237,12 +315,12 @@ impl Buffer {
     }
 
     /// Ensure the buffer has free capacity, optionally ensuring minimum buffer size.
-    fn ensure_capacity(&mut self, required: usize) -> io::Result<()> {
+    fn ensure_capacity(&mut self, required: usize, max_capacity: usize) -> io::Result<()> {
         let free_bytes: usize = self.block.len() - self.offset;
         let extra_bytes_needed: usize = required.saturating_sub(self.block.len());
         if free_bytes == 0 || extra_bytes_needed > 0 {
             let increase = std::cmp::max(Buffer::BLOCK_SIZE, extra_bytes_needed);
-            self.grow(increase)?;
+            self.grow(increase, max_capacity)?;
         }
 
         // Assert that the buffer at least one free byte.
@@ -262,13 +340,13 @@ impl Buffer {
     ///
     /// [`BLOCK_SIZE`]: Self::BLOCK_SIZE
     /// [`MAX_CAPACITY`]: Self::MAX_CAPACITY
-    fn grow(&mut self, num_bytes: usize) -> io::Result<()> {
+    fn grow(&mut self, num_bytes: usize, max_capacity: usize) -> io::Result<()> {
         let min_size = self.block.len() + num_bytes;
         let new_size = match min_size % Self::BLOCK_SIZE {
             0 => min_size,
             n => min_size + (Self::BLOCK_SIZE - n),
         };
-        if new_size > Self::MAX_CAPACITY {
+        if new_size > max_capacity {
             Err(io::Error::other("incoming data too large"))
         } else {
             self.block.resize(new_size, 0);
@@ -314,6 +392,49 @@ impl Buffer {
     fn return_block(&mut self, block: BytesMut) {
         self.block = block;
     }
+}
+
+fn declared_literal_over_limit(buf: &[u8], max_literal_bytes: usize) -> Option<usize> {
+    let mut cursor = 0;
+    while cursor < buf.len() {
+        let open = buf[cursor..]
+            .iter()
+            .position(|byte| *byte == b'{')
+            .map(|offset| cursor + offset)?;
+        let mut end = open + 1;
+        let digits_start = end;
+        while end < buf.len() && buf[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == digits_start {
+            cursor = open + 1;
+            continue;
+        }
+        let digits_end = end;
+        if end < buf.len() && buf[end] == b'+' {
+            end += 1;
+        }
+        if buf.get(end..end + 3) != Some(&b"}\r\n"[..]) {
+            cursor = open + 1;
+            continue;
+        }
+        let declared = std::str::from_utf8(&buf[digits_start..digits_end])
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        if declared > max_literal_bytes {
+            return Some(declared);
+        }
+        let body_start = end + 3;
+        let Some(next) = body_start.checked_add(declared) else {
+            return Some(usize::MAX);
+        };
+        if next > buf.len() {
+            return None;
+        }
+        cursor = next;
+    }
+    None
 }
 
 impl fmt::Debug for Buffer {
@@ -520,13 +641,17 @@ mod tests {
     fn test_buffer_grow() {
         let mut buf = Buffer::new();
         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
-        buf.grow(1).unwrap();
+        buf.grow(1, ResponseLimits::DEFAULT_MAX_BYTES).unwrap();
         assert_eq!(buf.block.len(), 2 * Buffer::BLOCK_SIZE);
 
-        buf.grow(Buffer::BLOCK_SIZE + 1).unwrap();
+        buf.grow(Buffer::BLOCK_SIZE + 1, ResponseLimits::DEFAULT_MAX_BYTES)
+            .unwrap();
         assert_eq!(buf.block.len(), 4 * Buffer::BLOCK_SIZE);
 
-        let ret = buf.grow(Buffer::MAX_CAPACITY);
+        let ret = buf.grow(
+            ResponseLimits::DEFAULT_MAX_BYTES,
+            ResponseLimits::DEFAULT_MAX_BYTES,
+        );
         assert!(ret.is_err());
     }
 
@@ -539,7 +664,8 @@ mod tests {
         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
 
         // Still has capacity, no size request.
-        buf.ensure_capacity(0).unwrap();
+        buf.ensure_capacity(0, ResponseLimits::DEFAULT_MAX_BYTES)
+            .unwrap();
         assert_eq!(buf.free_as_mut_slice().len(), 1);
         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
 
@@ -549,14 +675,19 @@ mod tests {
         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
 
         // No capacity, no size request.
-        buf.ensure_capacity(0).unwrap();
+        buf.ensure_capacity(0, ResponseLimits::DEFAULT_MAX_BYTES)
+            .unwrap();
         assert_eq!(buf.free_as_mut_slice().len(), Buffer::BLOCK_SIZE);
         assert_eq!(buf.block.len(), 2 * Buffer::BLOCK_SIZE);
 
         // Some capacity, size request.
         buf.extend_used(5);
         assert_eq!(buf.offset, Buffer::BLOCK_SIZE + 5);
-        buf.ensure_capacity(3 * Buffer::BLOCK_SIZE - 6).unwrap();
+        buf.ensure_capacity(
+            3 * Buffer::BLOCK_SIZE - 6,
+            ResponseLimits::DEFAULT_MAX_BYTES,
+        )
+        .unwrap();
         assert_eq!(buf.free_as_mut_slice().len(), 2 * Buffer::BLOCK_SIZE - 5);
         assert_eq!(buf.block.len(), 3 * Buffer::BLOCK_SIZE);
     }
@@ -577,7 +708,8 @@ mod tests {
 
         for i in 1..500 {
             // Ask for `i` bytes.
-            buf.ensure_capacity(i).unwrap();
+            buf.ensure_capacity(i, ResponseLimits::DEFAULT_MAX_BYTES)
+                .unwrap();
 
             // Test that we can read at least 1 byte.
             let free = buf.free_as_mut_slice();
@@ -598,7 +730,7 @@ mod tests {
     fn test_buffer_take_and_return_block() {
         // This test identifies blocks by their size.
         let mut buf = Buffer::new();
-        buf.grow(1).unwrap();
+        buf.grow(1, ResponseLimits::DEFAULT_MAX_BYTES).unwrap();
         let block_size = buf.block.len();
 
         let block = buf.take_block();
@@ -633,5 +765,48 @@ mod tests {
             format!("{:?}", Buffer::new()),
             format!(r#"Buffer {{ used: 0, capacity: {} }}"#, Buffer::BLOCK_SIZE)
         );
+    }
+
+    #[test]
+    fn test_declared_literal_limit_scanner_skips_literal_content() {
+        assert_eq!(
+            declared_literal_over_limit(b"* 1 FETCH (BODY[] {9}\r\n{999}\r\nx)\r\n", 9),
+            None
+        );
+        assert_eq!(
+            declared_literal_over_limit(b"* 1 FETCH (BODY[] {10}\r\n", 9),
+            Some(10)
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn rejects_declared_literal_before_large_allocation() {
+        use crate::mock_stream::MockStream;
+        use futures::TryStreamExt;
+
+        let response = b"* 1 FETCH (BODY[] {32}\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)\r\n";
+        let mut stream = ImapStream::new(MockStream::new(response.to_vec()));
+        stream
+            .set_response_limits(ResponseLimits::new(128, 8))
+            .unwrap();
+        let error = stream.try_next().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(stream.buffer.block.len() <= Buffer::BLOCK_SIZE);
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn rejects_response_at_caller_ceiling() {
+        use crate::mock_stream::MockStream;
+        use futures::TryStreamExt;
+
+        let response = b"* OK synthetic-response-that-is-longer-than-limit\r\n";
+        let mut stream = ImapStream::new(MockStream::new(response.to_vec()));
+        stream
+            .set_response_limits(ResponseLimits::new(16, 8))
+            .unwrap();
+        let error = stream.try_next().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

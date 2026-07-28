@@ -33,7 +33,7 @@ base64 = "0.22.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3.15"
-imap-proto = "0.16.7"
+imap-proto = { git = "https://github.com/gabeosx/tokio-imap", rev = "68a4e1dc6beffcb82b9ade4b818d2af8b8594649" }
 log = "0.4.8"
 nom = "7.0"
 pin-project = "1"

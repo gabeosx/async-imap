@@ -9,6 +9,7 @@ use pin_project::pin_project;
 use crate::client::Session;
 use crate::error::Result;
 use crate::imap_stream::ImapStream;
+use crate::parse::ResponseRouter;
 use crate::types::IdGenerator;
 use crate::Connection;
 
@@ -168,17 +169,28 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         S: Read + Write + Unpin + fmt::Debug,
         F: FnOnce(DeflateStream<T>) -> S,
     {
+        self.uidonly_state.check()?;
         let Self {
             mut conn,
             unsolicited_responses_tx,
             unsolicited_responses,
+            uidonly_responses_tx,
+            uidonly_responses,
+            uidonly_state,
         } = self;
-        conn.run_command_and_check_ok("COMPRESS DEFLATE", Some(unsolicited_responses_tx.clone()))
-            .await?;
+        let id = conn.run_command("COMPRESS DEFLATE").await?;
+        let responses = ResponseRouter::with_state(
+            unsolicited_responses_tx.clone(),
+            uidonly_responses_tx.clone(),
+            uidonly_state.clone(),
+        );
+        conn.check_done_ok_routed(&id, Some(responses)).await?;
 
+        let response_limits = conn.response_limits();
         let stream = conn.into_inner();
         let deflate_stream = DeflateStream::new(stream);
-        let stream = ImapStream::new(f(deflate_stream));
+        let mut stream = ImapStream::new(f(deflate_stream));
+        stream.set_response_limits(response_limits)?;
         let conn = Connection {
             stream,
             request_ids: IdGenerator::new(),
@@ -187,6 +199,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             conn,
             unsolicited_responses_tx,
             unsolicited_responses,
+            uidonly_responses_tx,
+            uidonly_responses,
+            uidonly_state,
         };
         Ok(session)
     }

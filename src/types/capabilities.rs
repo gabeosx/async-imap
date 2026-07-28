@@ -88,4 +88,44 @@ impl Capabilities {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Returns the RFC 9738 MESSAGELIMIT value, when advertised.
+    ///
+    /// If a malformed or zero value is advertised it is ignored. If multiple
+    /// values are present, the most conservative value is returned.
+    pub fn message_limit(&self) -> Option<u32> {
+        self.0
+            .iter()
+            .filter_map(|capability| {
+                let Capability::Atom(value) = capability else {
+                    return None;
+                };
+                let (name, value) = value.split_once('=')?;
+                if !name.eq_ignore_ascii_case("MESSAGELIMIT") {
+                    return None;
+                }
+                value.parse::<u32>().ok().filter(|limit| *limit > 0)
+            })
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_messagelimit_conservatively() {
+        let capabilities = Capabilities(
+            [
+                Capability::Atom("MESSAGELIMIT=1000".into()),
+                Capability::Atom("messagelimit=500".into()),
+                Capability::Atom("MESSAGELIMIT=0".into()),
+                Capability::Atom("MESSAGELIMIT=invalid".into()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(capabilities.message_limit(), Some(500));
+    }
 }
